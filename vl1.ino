@@ -1,276 +1,169 @@
 #include <Arduino.h>
 #include <LiquidCrystal.h>
 
-// Parallel LCD 16x2 (HD44780, 4-bit mode)
-// Pins: RS, EN, D4, D5, D6, D7
-// LCD pins: RS, EN, D4, D5, D6, D7
-// Remapped D4..D7 to ESP32 pins that are commonly available on devkits
-LiquidCrystal lcd(18, 19, 21, 22, 23, 25);
+// Khởi tạo LCD: RS, E, D4, D5, D6, D7
+LiquidCrystal lcd(21, 22, 13, 23, 18, 19);
 
-// Hardware configuration
-constexpr uint8_t PIN_SENSOR_1 = 27;
-constexpr uint8_t PIN_SENSOR_2 = 26;
-constexpr uint8_t PIN_RESET_BUTTON = 33;
-constexpr uint8_t PIN_WARNING_LED = 32;
+// ================= GPIO =================
+const int SENSOR1 = 27;
+const int SENSOR2 = 26;
+const int LED_PIN = 25;
+const int BUTTON_PIN = 33;
 
-// Most IR obstacle sensors are active LOW.
-constexpr bool SENSOR_ACTIVE_LOW = true;
+// ================= SETTINGS =================
+const float DISTANCE = 0.20;       // Khoảng cách giữa 2 cảm biến (mét)
+const float SPEED_LIMIT = 1.00;    // Giới hạn tốc độ (m/s)
+const unsigned long TIMEOUT_US = 5000000UL; // Timeout 5 giây
 
-// Distance between the two sensors (meters).
-constexpr float SENSOR_DISTANCE_M = 0.20f;
+// ================= VARIABLES =================
+unsigned long startTime = 0;
+unsigned long stopTime = 0;
 
-// Speed threshold for the warning LED (m/s).
-constexpr float SPEED_LIMIT_MPS = 1.00f;
+bool s1_triggered = false; // Cờ khóa cảm biến 1
+bool s2_triggered = false; // Cờ khóa cảm biến 2
 
-// Timeout if sensor 2 not triggered within 5 seconds.
-constexpr uint32_t MEASUREMENT_TIMEOUT_US = 5000000UL;
+bool measuring = false;
+bool measured = false;
+bool isOverSpeed = false;  // Cờ báo quá tốc độ
 
-constexpr uint32_t BUTTON_DEBOUNCE_MS = 40;
+bool ledState = false;
+unsigned long lastBlink = 0;
 
-enum class MeasureState : uint8_t {
-  Idle,
-  WaitingSecondSensor,
-  ResultReady,
-  Timeout
-};
-
-enum class DisplayMode : uint8_t {
-  Startup,
-  Idle,
-  Waiting,
-  Result,
-  Timeout
-};
-
-portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
-
-volatile MeasureState measureState = MeasureState::Idle;
-volatile uint32_t startMicrosValue = 0;
-volatile uint32_t stopMicrosValue = 0;
-
-float measuredSpeedMps = 0.0f;
-uint32_t measuredElapsedUs = 0;
-bool warningLedState = false;
-DisplayMode currentDisplayMode = DisplayMode::Startup;
-
-bool lastButtonRaw = HIGH;
-bool lastButtonStable = HIGH;
-uint32_t lastButtonChangeMs = 0;
-
-// Return true when the sensor input is in its active state.
-static inline bool isSensorActive(uint8_t pin) {
-  const uint8_t activeLevel = SENSOR_ACTIVE_LOW ? LOW : HIGH;
-  return digitalRead(pin) == activeLevel;
-}
-
-// Clear all measurement data and turn off the warning LED.
-void resetMeasurement() {
-  portENTER_CRITICAL(&stateMux);
-  measureState = MeasureState::Idle;
-  startMicrosValue = 0;
-  stopMicrosValue = 0;
-  portEXIT_CRITICAL(&stateMux);
-
-  measuredSpeedMps = 0.0f;
-  measuredElapsedUs = 0;
-  warningLedState = false;
-  digitalWrite(PIN_WARNING_LED, LOW);
-}
-
-// Show the idle/start screen on the LCD.
-void showIdleScreen() {
+// ==================================================
+void resetSystem() {
+  measuring = false;
+  measured = false;
+  isOverSpeed = false;
+  ledState = false;
+  
+  s1_triggered = false;
+  s2_triggered = false;
+  
+  digitalWrite(LED_PIN, LOW);
   lcd.clear();
   lcd.setCursor(0, 0);
-  lcd.print("ESP32 SPEED MTR");
+  lcd.print("ESP32 SPEED");
   lcd.setCursor(0, 1);
-  lcd.print("Press RESET");
+  lcd.print("READY");
 }
 
-// Show the waiting screen while the object is traveling to sensor 2.
 void showWaitingScreen() {
   lcd.clear();
   lcd.setCursor(0, 0);
-  lcd.print("Measuring...");
+  lcd.print("MEASURING");
   lcd.setCursor(0, 1);
-  lcd.print("Wait sensor 2");
+  lcd.print("WAIT SENSOR2");
 }
 
-// Show the measured speed and warning status.
-void showResultScreen() {
-  lcd.clear();
-
-  char line1[17];
-  char line2[17];
-
-  snprintf(line1, sizeof(line1), "V=%0.2fm/s", measuredSpeedMps);
-  snprintf(line2, sizeof(line2), "%s", warningLedState ? "ALARM! RESET" : "OK - RESET");
-
-  lcd.setCursor(0, 0);
-  lcd.print(line1);
-  lcd.setCursor(0, 1);
-  lcd.print(line2);
-}
-
-// Show a timeout message when the second sensor is not triggered in time.
 void showTimeoutScreen() {
   lcd.clear();
   lcd.setCursor(0, 0);
   lcd.print("TIMEOUT");
   lcd.setCursor(0, 1);
-  lcd.print("Check sensors");
+  lcd.print("RESET SYSTEM");
 }
 
-// Update the LCD only when the visible mode changes.
-void renderDisplay(DisplayMode mode) {
-  if (mode == currentDisplayMode) {
-    return;
-  }
-
-  currentDisplayMode = mode;
-
-  switch (mode) {
-    case DisplayMode::Startup:
-    case DisplayMode::Idle:
-      showIdleScreen();
-      break;
-    case DisplayMode::Waiting:
-      showWaitingScreen();
-      break;
-    case DisplayMode::Result:
-      showResultScreen();
-      break;
-    case DisplayMode::Timeout:
-      showTimeoutScreen();
-      break;
-  }
-}
-
-// Interrupt handler for sensor 1: start timing when the object enters.
-void IRAM_ATTR sensor1ISR() {
-  if (!isSensorActive(PIN_SENSOR_1)) {
-    return;
-  }
-
-  portENTER_CRITICAL_ISR(&stateMux);
-  if (measureState == MeasureState::Idle) {
-    startMicrosValue = micros();
-    measureState = MeasureState::WaitingSecondSensor;
-  }
-  portEXIT_CRITICAL_ISR(&stateMux);
-}
-
-// Interrupt handler for sensor 2: stop timing when the object reaches the second point.
-void IRAM_ATTR sensor2ISR() {
-  if (!isSensorActive(PIN_SENSOR_2)) {
-    return;
-  }
-
-  portENTER_CRITICAL_ISR(&stateMux);
-  if (measureState == MeasureState::WaitingSecondSensor) {
-    stopMicrosValue = micros();
-    measureState = MeasureState::ResultReady;
-  }
-  portEXIT_CRITICAL_ISR(&stateMux);
-}
-
-// Read and debounce the reset button, then clear the measurement when pressed.
-void handleResetButton() {
-  const uint32_t nowMs = millis();
-  const bool rawReading = digitalRead(PIN_RESET_BUTTON);
-
-  if (rawReading != lastButtonRaw) {
-    lastButtonRaw = rawReading;
-    lastButtonChangeMs = nowMs;
-  }
-
-  if ((nowMs - lastButtonChangeMs) >= BUTTON_DEBOUNCE_MS && rawReading != lastButtonStable) {
-    lastButtonStable = rawReading;
-    if (lastButtonStable == LOW) {
-      resetMeasurement();
-      renderDisplay(DisplayMode::Idle);
+void blinkLed() {
+  if (millis() - lastBlink >= 250) {
+    lastBlink = millis();
+    ledState = !ledState;
+    digitalWrite(LED_PIN, ledState);
+    
+    lcd.setCursor(15, 1);
+    if (ledState) {
+      lcd.print("*");
+    } else {
+      lcd.print(" ");
     }
   }
 }
 
-// Handle timing, timeout, speed calculation, LED control, and screen updates.
-void updateMeasurementState() {
-  MeasureState localState;
-  uint32_t localStart;
-  uint32_t localStop;
-
-  portENTER_CRITICAL(&stateMux);
-  localState = measureState;
-  localStart = startMicrosValue;
-  localStop = stopMicrosValue;
-  portEXIT_CRITICAL(&stateMux);
-
-  if (localState == MeasureState::WaitingSecondSensor) {
-    const uint32_t elapsedSinceStart = micros() - localStart;
-    if (elapsedSinceStart > MEASUREMENT_TIMEOUT_US) {
-      portENTER_CRITICAL(&stateMux);
-      if (measureState == MeasureState::WaitingSecondSensor) {
-        measureState = MeasureState::Timeout;
-      }
-      portEXIT_CRITICAL(&stateMux);
-    }
-  }
-
-  portENTER_CRITICAL(&stateMux);
-  localState = measureState;
-  portEXIT_CRITICAL(&stateMux);
-
-  switch (localState) {
-    case MeasureState::Idle:
-      renderDisplay(DisplayMode::Idle);
-      break;
-
-    case MeasureState::WaitingSecondSensor:
-      renderDisplay(DisplayMode::Waiting);
-      break;
-
-    case MeasureState::ResultReady: {
-      const uint32_t elapsedUs = localStop - localStart;
-      measuredElapsedUs = elapsedUs;
-
-      const float elapsedSeconds = elapsedUs / 1000000.0f;
-      measuredSpeedMps = SENSOR_DISTANCE_M / elapsedSeconds;
-      warningLedState = measuredSpeedMps > SPEED_LIMIT_MPS;
-      digitalWrite(PIN_WARNING_LED, warningLedState ? HIGH : LOW);
-
-      renderDisplay(DisplayMode::Result);
-      break;
-    }
-
-    case MeasureState::Timeout:
-      warningLedState = false;
-      digitalWrite(PIN_WARNING_LED, LOW);
-      renderDisplay(DisplayMode::Timeout);
-      break;
-  }
-}
-
-// Configure pins, initialize the LCD, and attach sensor interrupts.
+// ==================================================
 void setup() {
-  pinMode(PIN_SENSOR_1, SENSOR_ACTIVE_LOW ? INPUT_PULLUP : INPUT_PULLDOWN);
-  pinMode(PIN_SENSOR_2, SENSOR_ACTIVE_LOW ? INPUT_PULLUP : INPUT_PULLDOWN);
-  pinMode(PIN_RESET_BUTTON, INPUT_PULLUP);
-  pinMode(PIN_WARNING_LED, OUTPUT);
-  digitalWrite(PIN_WARNING_LED, LOW);
-
-  // Initialize parallel LCD (16 cols, 2 rows)
+  pinMode(SENSOR1, INPUT_PULLUP);
+  pinMode(SENSOR2, INPUT_PULLUP);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  pinMode(LED_PIN, OUTPUT);
+  
+  digitalWrite(LED_PIN, LOW);
   lcd.begin(16, 2);
-  renderDisplay(DisplayMode::Startup);
-
-  attachInterrupt(digitalPinToInterrupt(PIN_SENSOR_1), sensor1ISR, CHANGE);
-  attachInterrupt(digitalPinToInterrupt(PIN_SENSOR_2), sensor2ISR, CHANGE);
-
-  resetMeasurement();
-  renderDisplay(DisplayMode::Idle);
+  
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("SYSTEM START");
+  lcd.setCursor(0, 1);
+  lcd.print("PLEASE WAIT");
+  delay(1500);
+  
+  resetSystem();
 }
 
-// Main loop: check the reset button and advance the measurement state machine.
+// ==================================================
 void loop() {
-  handleResetButton();
-  updateMeasurementState();
-  delay(5);
+  // ================= RESET BUTTON =================
+  if (digitalRead(BUTTON_PIN) == LOW) {
+    delay(20); // Chống nhiễu nút bấm
+    if (digitalRead(BUTTON_PIN) == LOW) {
+      resetSystem();
+      while (digitalRead(BUTTON_PIN) == LOW); // Chờ nhả nút
+    }
+  }
+
+  // ================= SENSOR 1 =================
+  // Chỉ kích hoạt ĐÚNG MỘT LẦN duy nhất khi s1_triggered chưa bật
+  if (!measuring && !measured && !s1_triggered && digitalRead(SENSOR1) == LOW) {
+    startTime = micros();
+    s1_triggered = true;// Khóa cảm biến 1 lại, không cho đè dữ liệu
+    measuring = true;
+    showWaitingScreen();
+  }
+  // ================= TIMEOUT =================
+  if (measuring && !measured && (micros() - startTime > TIMEOUT_US)) {
+
+  measuring = false;
+  measured = false;
+
+  s1_triggered = false;
+  s2_triggered = false;
+
+  digitalWrite(LED_PIN, LOW);
+
+  showTimeoutScreen();
+}
+
+  // ================= SENSOR 2 =================
+  // Chỉ cho phép kích hoạt khi hệ thống đang ĐANG đo và cảm biến 2 chưa từng bắt tín hiệu
+  if (measuring && !measured && !s2_triggered && digitalRead(SENSOR2) == LOW) {
+    stopTime = micros();
+    s2_triggered = true; // Khóa cảm biến 2 ngay lập tức để chống nhiễu lặp
+    unsigned long elapsed = stopTime - startTime;
+    float timeSec = elapsed / 1000000.0;
+    float speed = DISTANCE / timeSec;
+
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("V=");
+    lcd.print(speed, 2);
+    lcd.print(" m/s");
+
+    lcd.setCursor(0, 1);
+    if (speed > SPEED_LIMIT) {
+      lcd.print("OVER SPEED");
+      isOverSpeed = true; 
+    } else {
+      lcd.print("NORMAL");
+      isOverSpeed = false;
+      digitalWrite(LED_PIN, LOW);
+    }
+
+    measuring = false;
+    measured = true;
+  }
+
+  // ================= BLINK LED PROCESS =================
+  if (measured && isOverSpeed) {
+    blinkLed();
+  }
+
+  delay(1); // Giảm delay xuống 1ms để tăng độ nhạy quét chu kỳ loop lên gấp 5 lần
 }
